@@ -1,4 +1,4 @@
-# v0.4.0
+# v0.5.0
 # { "Depends": "py-genlayer:kzybg95x1gn21dw72m7hyg0maaap04n4nx55j9yt6fkdqxtz6bz0" }
 import genlayer as gl
 from genlayer.storage import TreeMap
@@ -29,6 +29,13 @@ DEF_REQ_TIMEOUT = 604800       # 7 days a pending request may sit before clearin
 DEF_THIN_TX = 5                # wallet tx count below this counts as thin
 RING_SIZE = 200                # bounded recent-checks ring buffer
 BODY_MAX = 200000              # per-fetch download cap, checked before parsing
+SIGNAL_MAX = 1000000000        # cap for fetched counters (prompt/storage bound)
+JURY_RAW_MAX = 2000            # cap for a raw jury reply before parsing
+MIN_GH_AGE_HUMAN = 30          # GitHub age (days) below this caps the band
+MAX_COOLDOWN = 31536000        # constructor bounds (1y / 5y / 1y / 1e6)
+MAX_VALIDITY = 157680000
+MAX_REQ_TIMEOUT = 31536000
+MAX_THIN_TX = 1000000
 GH_API = "https://api.github.com/users/"
 EXPLORER = "https://scan.bradbury.genlayer.com/api/v1/transactions?address="
 BANDS = ["HUMAN_LIKELY", "UNCERTAIN", "SYBIL_LIKELY"]
@@ -61,7 +68,17 @@ def _username_ok(u) -> bool:
   # digits, or hyphen. Usernames are normalized to lowercase for storage,
   # fetching, and uniqueness checks.
   if not isinstance(u, str) or len(u) == 0 or len(u) > 39: return False
+  if u.startswith("-") or u.endswith("-") or "--" in u: return False
   return all(c in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-" for c in u)
+
+
+def _is_int(v) -> bool:
+  # bool is an int subclass; a JSON true is never a valid counter/id.
+  return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _capped(v) -> int:
+  return min(int(v), SIGNAL_MAX)
 
 
 def _norm_username(u) -> str:
@@ -97,7 +114,10 @@ def _parse_iso(s):
     hh, mi, ss = int(s[11:13]), int(s[14:16]), int(s[17:19])
   except Exception:
     return None
-  if not (1 <= mo <= 12 and 1 <= dd <= 31 and hh < 24 and mi < 60 and ss < 60): return None
+  if not (1970 <= yy <= 2100 and 1 <= mo <= 12 and hh < 24 and mi < 60 and ss < 60): return None
+  mdays = [31, 29 if (yy % 4 == 0 and (yy % 100 != 0 or yy % 400 == 0)) else 28,
+           31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+  if not (1 <= dd <= mdays[mo - 1]): return None
   return _days(yy, mo, dd) * 86400 + hh * 3600 + mi * 60 + ss
 
 
@@ -153,14 +173,16 @@ def _vnorm(d):
   # {band, reason_code} — enums only, no score, no free text.
   if not isinstance(d, dict): return None
   if set(d.keys()) != {"band", "reason_code"}: return None
-  b = str(d.get("band", "")).strip().upper()
-  r = str(d.get("reason_code", "")).strip().upper()
+  if not isinstance(d.get("band"), str) or not isinstance(d.get("reason_code"), str): return None
+  b = d["band"].strip().upper()
+  r = d["reason_code"].strip().upper()
   if b in BANDS and r in REASONS: return {"band": b, "reason_code": r}
   return None
 
 
 def _parse_raw(res):
   if isinstance(res, str):
+    if len(res) > JURY_RAW_MAX: return None
     s = res.strip()
     if s.startswith("```"):
       lines = s.split("\n")[1:]
@@ -185,7 +207,9 @@ class SybilShield(gl.contract.Contract):
   ring: TreeMap[str, str]
   def __init__(self, cooldown_secs: bigint = DEF_COOLDOWN, validity_secs: bigint = DEF_VALIDITY,
                request_timeout_secs: bigint = DEF_REQ_TIMEOUT, thin_tx_threshold: bigint = DEF_THIN_TX):
-    if int(cooldown_secs) <= 0 or int(validity_secs) <= 0 or int(request_timeout_secs) <= 0 or int(thin_tx_threshold) < 0:
+    if not (0 < int(cooldown_secs) <= MAX_COOLDOWN and 0 < int(validity_secs) <= MAX_VALIDITY
+            and 0 < int(request_timeout_secs) <= MAX_REQ_TIMEOUT
+            and 0 <= int(thin_tx_threshold) <= MAX_THIN_TX):
       raise _UE("BAD_CONFIG")
     self.cool = int(cooldown_secs)
     self.valid_secs = int(validity_secs)
@@ -216,15 +240,24 @@ class SybilShield(gl.contract.Contract):
     if key in self.profiles and self.profiles[key] != "":
       return jl(self.profiles[key])
     return None
+  def _login_key(self, username):
+    return "u:" + username
+  def _id_key(self, github_id):
+    return "id:" + str(github_id)
   def _release_profile(self, username, subject, github_id=""):
     # Reservations are stored under both the login and the immutable
     # numeric GitHub id. Release only entries still pointing at this
     # subject (and, when given, this id), so an atomic username update
     # that already wrote the new reservation cannot delete it again.
-    for key in (username, str(github_id)):
-      if not key: continue
+    keys = [self._login_key(username)]
+    if github_id: keys.append(self._id_key(github_id))
+    for key in keys:
       rec = self._profile_owner(key)
       if rec is None or rec.get("subject") != subject: continue
+      # Only clear a reservation still naming the released login. After a
+      # rename (same id, new login) the id entry names the new login and
+      # must survive releasing the old one.
+      if _norm_username(rec.get("github", "")) != username: continue
       if github_id and str(rec.get("github_id", "")) != str(github_id): continue
       self.profiles[key] = ""
   def _check_profile_available(self, username, subject, now, github_id=""):
@@ -232,27 +265,36 @@ class SybilShield(gl.contract.Contract):
     # an attestation is live. The numeric id is authoritative: renaming
     # the handle does not free the account. An expired attestation (or a
     # cleared/abandoned request) releases lazily and is overwritten.
-    for key in (username, str(github_id)):
-      if not key: continue
+    keys = [self._login_key(username)]
+    if github_id: keys.append(self._id_key(github_id))
+    for key in keys:
       rec = self._profile_owner(key)
       if rec is None or rec.get("subject") == subject: continue
       owner = str(rec.get("subject", ""))
       pending = self._pending(owner)
-      if pending is not None and (
+      # An expired pending request no longer blocks: it is lazily evicted
+      # by the new reservation (its owner can no longer run it).
+      if pending is not None and now < int(pending["requested_at"]) + int(self.req_timeout) and (
           (github_id and str(pending.get("github_id", "")) == str(github_id))
           or _norm_username(pending.get("github", "")) == username):
         raise _UE("PROFILE_IN_USE")
       att = self._att(owner)
-      if att is not None and int(att["expires_at"]) > now and (
+      # Block while the attestation is live AND through the owner's
+      # cooldown, so rotating to a fresh wallet cannot reuse the same
+      # GitHub identity to bypass the completed-check cooldown.
+      if att is not None and now < max(int(att["expires_at"]),
+                                       int(att["checked_at"]) + int(self.cool)) and (
           (github_id and str(att.get("github_id", "")) == str(github_id))
           or _norm_username(att.get("github", "")) == username):
         raise _UE("PROFILE_IN_USE")
-  def _reserve_profile(self, username, subject, now, github_id):
+  def _reserve_profile(self, username, subject, now, github_id, expires_at=None):
     self._check_profile_available(username, subject, now, github_id)
+    if expires_at is None: expires_at = now + int(self.req_timeout)
     rec = {"subject": subject, "github": username,
-           "github_id": str(github_id), "reserved_at": str(now)}
-    self.profiles[str(github_id)] = jd(rec)
-    self.profiles[username] = jd(rec)
+           "github_id": str(github_id), "reserved_at": str(now),
+           "expires_at": str(int(expires_at))}
+    self.profiles[self._id_key(github_id)] = jd(rec)
+    self.profiles[self._login_key(username)] = jd(rec)
   def _require_profile_proof(self, subject, username):
     # Consensus snapshot of the profile id/login/bio/proof before any
     # reservation is written, so a stolen profile cannot even be reserved.
@@ -270,13 +312,16 @@ class SybilShield(gl.contract.Contract):
             bio = d.get("bio") if isinstance(d.get("bio"), str) else ""
             login = _norm_username(d.get("login", ""))
             gid = d.get("id")
-            if isinstance(gid, int) and gid > 0:
+            if _is_int(gid) and 0 < gid <= SIGNAL_MAX:
               github_id = str(gid)
             if login == username and github_id:
               present = 1
         except Exception:
           pass
-      return _cj({"present": present, "bio": bio, "github_id": github_id,
+      # Bio text itself stays out of the equivalence key: validators agree
+      # on present/login/id/proof only, so an unrelated bio edit between
+      # fetches cannot split consensus.
+      return _cj({"present": present, "github_id": github_id,
                   "login": login,
                   "proof": 1 if _proof_in_bio(bio, subject) else 0})
     sig = jl(str(gl.eq_principle.strict_eq(fn)))
@@ -290,22 +335,24 @@ class SybilShield(gl.contract.Contract):
     # one consensus snapshot — never from raw payload bytes.
     def fn():
       now = _now_unix()
-      gh = {"present": 0, "age_days": -1, "public_repos": -1, "followers": -1, "bio": "", "proof": 0, "github_id": "", "login": ""}
+      gh = {"present": 0, "age_days": -1, "public_repos": -1, "followers": -1, "proof": 0, "github_id": "", "login": ""}
       if username:
         body = _fetch(GH_API + username)
         if body is not None:
           try:
             d = jl(body.decode("utf-8", errors="replace"))
-            created = _parse_iso(d.get("created_at"))
-            repos = int(d["public_repos"])
-            fols = int(d["followers"])
-            bio = d.get("bio") if isinstance(d.get("bio"), str) else ""
-            login = _norm_username(d.get("login", ""))
-            gid = d.get("id")
-            github_id = str(gid) if isinstance(gid, int) and gid > 0 else ""
-            if created is not None and repos >= 0 and fols >= 0 and login == username and github_id:
+            created = _parse_iso(d.get("created_at")) if isinstance(d, dict) else None
+            repos = d.get("public_repos") if isinstance(d, dict) else None
+            fols = d.get("followers") if isinstance(d, dict) else None
+            bio = d.get("bio") if isinstance(d, dict) and isinstance(d.get("bio"), str) else ""
+            login = _norm_username(d.get("login", "")) if isinstance(d, dict) else ""
+            gid = d.get("id") if isinstance(d, dict) else None
+            github_id = str(gid) if _is_int(gid) and 0 < gid <= SIGNAL_MAX else ""
+            if (created is not None and created <= now + 86400
+                    and _is_int(repos) and repos >= 0 and _is_int(fols) and fols >= 0
+                    and login == username and github_id):
               gh = {"present": 1, "age_days": max(0, (now - created) // 86400),
-                    "public_repos": repos, "followers": fols, "bio": bio,
+                    "public_repos": _capped(repos), "followers": _capped(fols),
                     "github_id": github_id, "login": login,
                     "proof": 1 if _proof_in_bio(bio, subject) else 0}
           except Exception:
@@ -318,14 +365,14 @@ class SybilShield(gl.contract.Contract):
       if body is not None:
         try:
           d = jl(body.decode("utf-8", errors="replace"))
-          txc = int(d["total"])
-          if txc >= 0:
+          txc = d.get("total") if isinstance(d, dict) else None
+          if _is_int(txc) and txc >= 0:
             w["present"] = 1
-            w["tx_count"] = txc
+            w["tx_count"] = _capped(txc)
             txs = d.get("transactions")
-            if isinstance(txs, list) and len(txs) > 0:
-              ts = int(txs[0].get("submission_timestamp"))
-              if ts > 0: w["last_active"] = _iso(ts)
+            if isinstance(txs, list) and len(txs) > 0 and isinstance(txs[0], dict):
+              ts = txs[0].get("submission_timestamp")
+              if _is_int(ts) and 0 < ts <= now + 86400: w["last_active"] = _iso(ts)
         except Exception:
           pass
       return _cj({"github": gh, "wallet": w})
@@ -376,8 +423,10 @@ class SybilShield(gl.contract.Contract):
     s = self._subject(self._sender())
     if not _username_ok(github_username): raise _UE("BAD_USERNAME")
     username = _norm_username(github_username)
-    if self._pending(s) is not None: raise _UE("PENDING_EXISTS")
     now = self._now()
+    old = self._pending(s)
+    if old is not None and now < int(old["requested_at"]) + int(self.req_timeout):
+      raise _UE("PENDING_EXISTS")
     att = self._att(s)
     if att is not None:
       if int(att["expires_at"]) > now: raise _UE("ATTESTATION_LIVE")
@@ -385,6 +434,12 @@ class SybilShield(gl.contract.Contract):
     self._check_profile_available(username, s, now)
     github_id = self._require_profile_proof(s, username)
     self._reserve_profile(username, s, now, github_id)
+    if old is not None and not (_norm_username(old["github"]) == username
+                                and str(old.get("github_id", "")) == github_id):
+      # Expired pending replaced only after proof + new reservation, so a
+      # failed replacement leaves the old record untouched. Same login+id
+      # needs no release: the reservation was just refreshed in place.
+      self._release_profile(_norm_username(old["github"]), s, old.get("github_id", ""))
     rec = {"subject": s, "github": username, "github_id": github_id,
            "requested_at": str(now), "requester": s}
     self.reqs[s] = jd(rec)
@@ -409,13 +464,16 @@ class SybilShield(gl.contract.Contract):
     old = _norm_username(rec["github"])
     old_id = str(rec.get("github_id", ""))
     now = self._now()
+    if now >= int(rec["requested_at"]) + int(self.req_timeout):
+      raise _UE("REQUEST_EXPIRED")
     # Atomic correction: availability + proof + the new login/id
     # reservation all succeed before the old reservation is released.
     # Any failure above leaves the old request and reservation intact.
     self._check_profile_available(username, s, now)
     github_id = self._require_profile_proof(s, username)
     if username == old and github_id == old_id: return _cj(rec)
-    self._reserve_profile(username, s, now, github_id)
+    self._reserve_profile(username, s, now, github_id,
+                          expires_at=int(rec["requested_at"]) + int(self.req_timeout))
     self._release_profile(old, s, old_id)
     rec["github"] = username
     rec["github_id"] = github_id
@@ -440,6 +498,8 @@ class SybilShield(gl.contract.Contract):
     if self._sender() != s: raise _UE("ONLY_SUBJECT")
     rec = self._pending(s)
     if rec is None: raise _UE("NO_REQUEST_TO_RUN")
+    if self._now() >= int(rec["requested_at"]) + int(self.req_timeout):
+      raise _UE("REQUEST_EXPIRED")
     username = _norm_username(rec["github"])
     sig = self._signals(s, username)
     gh, w = sig["github"], sig["wallet"]
@@ -449,12 +509,22 @@ class SybilShield(gl.contract.Contract):
     raw = self._jury(s, username, sig)
     if raw == "JURY_MALFORMED": raise _UE("JURY_MALFORMED")
     v = jl(raw)
-    # Deterministic clamp (contract code, never the jury): when both
-    # signals are absent or thin, the band is capped at UNCERTAIN.
-    thin = gh["present"] == 0 and (w["present"] == 0 or int(w["tx_count"]) < int(self.thin_tx))
+    # Deterministic consistency clamp (contract code, never the jury).
+    # HUMAN_LIKELY requires a consistent reason (STRONG_HISTORY or
+    # MIXED_SIGNALS), a GitHub account at least MIN_GH_AGE_HUMAN days
+    # old, and a readable wallet history at/above the thin threshold:
+    # a fetch failure or thin/new signals can never yield eligibility.
+    # SYBIL_LIKELY + STRONG_HISTORY is likewise contradictory and is
+    # pulled to UNCERTAIN. The reason_code is kept; score follows band.
     clamped = 0
     band = v["band"]
-    if thin and band == "HUMAN_LIKELY":
+    if band == "HUMAN_LIKELY" and (
+        v["reason_code"] not in ("STRONG_HISTORY", "MIXED_SIGNALS")
+        or int(gh["age_days"]) < MIN_GH_AGE_HUMAN
+        or w["present"] == 0 or int(w["tx_count"]) < int(self.thin_tx)):
+      band = "UNCERTAIN"
+      clamped = 1
+    elif band == "SYBIL_LIKELY" and v["reason_code"] == "STRONG_HISTORY":
       band = "UNCERTAIN"
       clamped = 1
     now = self._now()
@@ -469,9 +539,10 @@ class SybilShield(gl.contract.Contract):
     self.atts[s] = jd(att)
     reservation = {"subject": s, "github": username,
                    "github_id": att["github_id"], "reserved_at": str(now),
-                   "expires_at": att["expires_at"]}
-    self.profiles[att["github_id"]] = jd(reservation)
-    self.profiles[username] = jd(reservation)
+                   "expires_at": str(max(now + int(self.valid_secs),
+                                          now + int(self.cool)))}
+    self.profiles[self._id_key(att["github_id"])] = jd(reservation)
+    self.profiles[self._login_key(username)] = jd(reservation)
     self.reqs[s] = ""
     seq = int(self.nchecks)
     self.ring[str(seq % RING_SIZE)] = jd({"subject": s, "band": band,
@@ -493,7 +564,9 @@ class SybilShield(gl.contract.Contract):
     s = str(subject).strip().lower()
     att = self._att(s)
     if att is None: return False
-    return att["band"] == "HUMAN_LIKELY" and int(att["expires_at"]) > self._now()
+    return (att["band"] == "HUMAN_LIKELY"
+            and att["reason_code"] in ("STRONG_HISTORY", "MIXED_SIGNALS")
+            and int(att["expires_at"]) > self._now())
   @gl.public.view
   def get_request(self, subject: str) -> str:
     s = str(subject).strip().lower()
@@ -501,12 +574,17 @@ class SybilShield(gl.contract.Contract):
     return _cj(rec) if rec is not None else ""
   @gl.public.view
   def get_profile_reservation(self, github_username: str) -> str:
-    rec = self._profile_owner(_norm_username(github_username))
-    return _cj(rec) if rec is not None else ""
+    if not _username_ok(github_username): return ""
+    rec = self._profile_owner(self._login_key(_norm_username(github_username)))
+    if rec is None: return ""
+    out = dict(rec)
+    out["live"] = int(rec["expires_at"]) > self._now() if rec.get("expires_at") else True
+    return _cj(out)
   @gl.public.view
   def list_recent_checks(self, offset: bigint, limit: bigint) -> str:
     off = max(0, int(offset))
-    lim = min(50, max(1, int(limit)))
+    lim = min(50, int(limit))
+    if lim <= 0: return _cj([])
     total = int(self.nchecks)
     avail = min(total, RING_SIZE)
     out = []

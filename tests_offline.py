@@ -1,4 +1,4 @@
-"""Offline negative + positive suite for SybilShield v0.4.0 (stubbed GenVM).
+"""Offline negative + positive suite for SybilShield v0.5.0 (stubbed GenVM).
 Run: python3 tests_offline.py
 
 Mirrors the FlightCover tests-v1.1 harness pattern: WEB maps URL ->
@@ -371,7 +371,8 @@ def t07_bad_subject():
 def t08_bad_username():
     set_time(T0)
     c = fresh()
-    for bad in ("", "a" * 40, "bad name", "bad_name", "user!", "a/b", "üser"):
+    for bad in ("", "a" * 40, "bad name", "bad_name", "user!", "a/b", "üser",
+                "-", "-abc", "abc-", "a--b"):
         expect_err(c, S1, c.request_check, bad, code="BAD_USERNAME")
     serve_github("a" * 39, subject=S1)
     call(c, S1, c.request_check, "a" * 39)          # boundary: 39 ok
@@ -379,7 +380,7 @@ def t08_bad_username():
     call(c, S2, c.request_check, "hubot")
     assert int(c.balance) == 0
 
-def t09_proven_profile_no_clamp_when_wallet_absent():
+def t09_wallet_fetch_failure_caps_band():
     set_time(T0)
     c = fresh()
     serve_github("octocat", subject=S1)
@@ -387,13 +388,14 @@ def t09_proven_profile_no_clamp_when_wallet_absent():
     call(c, S1, c.request_check, "octocat")
     globals()["PROMPT_FN"] = jury("HUMAN_LIKELY", "STRONG_HISTORY")
     out = json.loads(call(c, S1, c.run_check, S1))
-    assert out["band"] == "HUMAN_LIKELY" and out["clamped"] == 0
+    assert out["band"] == "UNCERTAIN" and out["clamped"] == 1
     a = att(c, S1)
-    assert a["band"] == "HUMAN_LIKELY" and a["score"] == 90
-    assert c.is_eligible(S1) is True
+    assert a["band"] == "UNCERTAIN" and a["score"] == 58
+    assert a["signals"]["wallet_present"] == 0
+    assert c.is_eligible(S1) is False
     assert int(c.balance) == 0
 
-def t10_no_clamp_thin_wallet_with_proven_profile():
+def t10_thin_wallet_caps_band():
     set_time(T0)
     c = fresh()
     serve_wallet(S1, 2)                                # 2 < thin threshold 5
@@ -401,21 +403,22 @@ def t10_no_clamp_thin_wallet_with_proven_profile():
     call(c, S1, c.request_check, "octocat")
     globals()["PROMPT_FN"] = jury("HUMAN_LIKELY", "STRONG_HISTORY")
     out = json.loads(call(c, S1, c.run_check, S1))
-    assert out["band"] == "HUMAN_LIKELY" and out["clamped"] == 0
+    assert out["band"] == "UNCERTAIN" and out["clamped"] == 1
+    assert c.is_eligible(S1) is False
     assert int(c.balance) == 0
 
-def t11_no_clamp_github_present_wallet_absent():
+def t11_wallet_absent_caps_band():
     set_time(T0)
     c = fresh()
     serve_github("octocat")                            # wallet fetches fail
     call(c, S1, c.request_check, "octocat")
     globals()["PROMPT_FN"] = jury("HUMAN_LIKELY", "STRONG_HISTORY")
     out = json.loads(call(c, S1, c.run_check, S1))
-    assert out["band"] == "HUMAN_LIKELY" and out["clamped"] == 0
-    assert c.is_eligible(S1) is True
+    assert out["band"] == "UNCERTAIN" and out["clamped"] == 1
+    assert c.is_eligible(S1) is False
     assert int(c.balance) == 0
 
-def t12_no_clamp_strong_wallet_with_proven_profile():
+def t12_strong_signals_no_clamp():
     set_time(T0)
     c = fresh()
     serve_wallet(S1, 120)                              # proven GitHub, deep wallet
@@ -528,7 +531,10 @@ def t18_default_config_is_production():
 
 def t19_bad_config():
     set_time(T0)
-    for kw in ({"cooldown_secs": 0}, {"validity_secs": 0}, {"request_timeout_secs": -1}):
+    for kw in ({"cooldown_secs": 0}, {"validity_secs": 0}, {"request_timeout_secs": -1},
+               {"cooldown_secs": 31536001}, {"validity_secs": 157680001},
+               {"request_timeout_secs": 31536001}, {"thin_tx_threshold": 1000001},
+               {"thin_tx_threshold": -1}):
         try:
             c = SybilShield.__new__(SybilShield)
             _ALLOCATING["on"] = True
@@ -689,14 +695,14 @@ def t27_expired_attestation_lazy_eviction_and_abandoned_pending_clear():
     call(c, S2, c.request_check, "octocat")
     res = json.loads(c.get_profile_reservation("octocat"))
     assert res["subject"] == S2 and res["github_id"] == "583231"
-    assert json.loads(c.profiles["583231"])["subject"] == S2
+    assert json.loads(c.profiles["id:583231"])["subject"] == S2
     # Abandoned pending: permissionless clear after timeout releases both.
     set_time(T0 + 1050)
     expect_err(c, B, c.clear_pending, S2, code="PENDING_NOT_EXPIRED")
     set_time(T0 + 1051)
     assert call(c, B, c.clear_pending, S2) == "PENDING_CLEARED"
     assert c.get_profile_reservation("octocat") == ""
-    assert c.profiles["583231"] == ""
+    assert c.profiles["id:583231"] == ""
     assert int(c.balance) == 0
 
 def t28_update_username_atomic_failure_and_success():
@@ -714,25 +720,226 @@ def t28_update_username_atomic_failure_and_success():
     req = json.loads(c.get_request(S1))
     assert req["github"] == "octocat" and req["github_id"] == "111"
     assert json.loads(c.get_profile_reservation("octocat"))["subject"] == S1
-    assert json.loads(c.profiles["111"])["subject"] == S1
+    assert json.loads(c.profiles["id:111"])["subject"] == S1
     # Successful update reserves new login/id, then releases old login/id.
     r = json.loads(call(c, S1, c.update_request_username, "monalisa"))
     assert r["github"] == "monalisa" and r["github_id"] == "333"
     assert r["requested_at"] == str(T0)
-    assert c.get_profile_reservation("octocat") == "" and c.profiles["111"] == ""
+    assert c.get_profile_reservation("octocat") == "" and c.profiles["id:111"] == ""
     assert json.loads(c.get_profile_reservation("monalisa"))["github_id"] == "333"
-    assert json.loads(c.profiles["333"])["subject"] == S1
+    assert json.loads(c.profiles["id:333"])["subject"] == S1
     # Released old account can be proven and reserved by another wallet.
     serve_github("octocat", subject=S3, github_id=111)
     call(c, S3, c.request_check, "octocat")
     assert int(c.balance) == 0
 
 
+def t29_numeric_username_cannot_collide_with_github_id():
+    set_time(T0)
+    c = fresh()
+    serve_github("12345", subject=S1, github_id=999)
+    serve_github("alice", subject=S2, github_id=12345)
+    call(c, S1, c.request_check, "12345")
+    call(c, S2, c.request_check, "alice")   # id 12345 != username "12345"
+    assert json.loads(c.get_profile_reservation("12345"))["subject"] == S1
+    assert json.loads(c.get_profile_reservation("alice"))["subject"] == S2
+    assert json.loads(c.profiles["id:12345"])["subject"] == S2
+    assert c.get_profile_reservation("bad name") == ""
+    assert int(c.balance) == 0
+
+def t30_update_to_renamed_handle_same_id_keeps_id_reservation():
+    set_time(T0)
+    c = fresh()
+    serve_github("octocat", subject=S1, github_id=111)
+    serve_github("octocat-renamed", subject=S1, github_id=111)
+    call(c, S1, c.request_check, "octocat")
+    r = json.loads(call(c, S1, c.update_request_username, "octocat-renamed"))
+    assert r["github"] == "octocat-renamed" and r["github_id"] == "111"
+    assert c.get_profile_reservation("octocat") == ""
+    assert json.loads(c.profiles["id:111"])["github"] == "octocat-renamed"
+    # Same account under its new handle still cannot back a second wallet.
+    serve_github("octocat-renamed", subject=S2, github_id=111)
+    expect_err(c, S2, c.request_check, "octocat-renamed", code="PROFILE_IN_USE")
+    assert int(c.balance) == 0
+
+def t31_expired_pending_cannot_run_or_update_and_is_evictable():
+    set_time(T0)
+    c = fresh()  # timeout 50
+    serve_github("octocat", subject=S1, github_id=111)
+    call(c, S1, c.request_check, "octocat")
+    set_time(T0 + 50)
+    serve_wallet(S1, 120)
+    globals()["PROMPT_FN"] = jury("HUMAN_LIKELY", "STRONG_HISTORY")
+    expect_err(c, S1, c.run_check, S1, code="REQUEST_EXPIRED")
+    expect_err(c, S1, c.update_request_username, "octocat", code="REQUEST_EXPIRED")
+    assert att(c, S1) is None
+    # A proven second wallet lazily evicts the expired reservation without
+    # waiting for a clear_pending transaction.
+    serve_github("octocat", subject=S2, github_id=111)
+    call(c, S2, c.request_check, "octocat")
+    assert json.loads(c.get_profile_reservation("octocat"))["subject"] == S2
+    # The stale owner's cancel must not release the new reservation.
+    assert call(c, S1, c.cancel_request) == "REQUEST_CANCELLED"
+    assert json.loads(c.get_profile_reservation("octocat"))["subject"] == S2
+    assert json.loads(c.get_request(S2))["github"] == "octocat"
+    assert int(c.balance) == 0
+
+def t32_owner_can_replace_own_expired_pending():
+    set_time(T0)
+    c = fresh()
+    serve_github("octocat", subject=S1, github_id=111)
+    serve_github("hubot", subject=S1, github_id=222)
+    call(c, S1, c.request_check, "octocat")
+    set_time(T0 + 51)
+    # Failed replacement (unproven) leaves the expired record untouched.
+    serve_github("ghost", subject=S2, github_id=333)
+    expect_err(c, S1, c.request_check, "ghost", code="PROFILE_NOT_PROVEN")
+    assert json.loads(c.get_request(S1))["github"] == "octocat"
+    r = json.loads(call(c, S1, c.request_check, "hubot"))
+    assert r["github"] == "hubot" and r["requested_at"] == str(T0 + 51)
+    assert c.get_profile_reservation("octocat") == ""
+    assert json.loads(c.get_profile_reservation("hubot"))["live"] is True
+    # Replacing an expired pending with the SAME login+id refreshes the
+    # reservation instead of releasing the one just written.
+    set_time(T0 + 102)
+    r = json.loads(call(c, S1, c.request_check, "hubot"))
+    assert r["requested_at"] == str(T0 + 102)
+    res = json.loads(c.get_profile_reservation("hubot"))
+    assert res["subject"] == S1 and res["live"] is True
+    assert json.loads(c.profiles["id:222"])["subject"] == S1
+    assert int(c.balance) == 0
+
+def t33_cooldown_cannot_be_bypassed_by_wallet_rotation():
+    set_time(T0)
+    c = fresh(cool=1000, valid=100, timeout=50)
+    serve_github("octocat", subject=S1, github_id=111)
+    serve_wallet(S1, 120)
+    call(c, S1, c.request_check, "octocat")
+    globals()["PROMPT_FN"] = jury("UNCERTAIN", "MIXED_SIGNALS")
+    call(c, S1, c.run_check, S1)
+    set_time(T0 + 101)  # attestation expired, cooldown still running
+    res = json.loads(c.get_profile_reservation("octocat"))
+    assert res["live"] is True and res["expires_at"] == str(T0 + 1000)
+    serve_github("octocat", subject=S2, github_id=111)  # bio moved to S2
+    expect_err(c, S2, c.request_check, "octocat", code="PROFILE_IN_USE")
+    set_time(T0 + 1001)  # cooldown over: identity may move
+    assert json.loads(c.get_profile_reservation("octocat"))["live"] is False
+    call(c, S2, c.request_check, "octocat")
+    assert json.loads(c.get_profile_reservation("octocat"))["subject"] == S2
+    assert int(c.balance) == 0
+
+def t34_score_band_consistency_clamp():
+    cases = [("HUMAN_LIKELY", "NO_PUBLIC_SIGNALS", "UNCERTAIN", 30, False),
+             ("HUMAN_LIKELY", "NEW_ACCOUNTS", "UNCERTAIN", 40, False),
+             ("HUMAN_LIKELY", "THIN_ACTIVITY", "UNCERTAIN", 45, False),
+             ("SYBIL_LIKELY", "STRONG_HISTORY", "UNCERTAIN", 58, False),
+             ("HUMAN_LIKELY", "MIXED_SIGNALS", "HUMAN_LIKELY", 78, True),
+             ("SYBIL_LIKELY", "NO_PUBLIC_SIGNALS", "SYBIL_LIKELY", 10, False)]
+    for band, reason, want_band, want_score, want_elig in cases:
+        set_time(T0)
+        c = fresh()
+        serve_github("octocat", subject=S1)
+        serve_wallet(S1, 120)
+        call(c, S1, c.request_check, "octocat")
+        globals()["PROMPT_FN"] = jury(band, reason)
+        out = json.loads(call(c, S1, c.run_check, S1))
+        assert out["band"] == want_band, (band, reason, out)
+        assert out["clamped"] == (0 if want_band == band else 1)
+        assert att(c, S1)["score"] == want_score
+        assert c.is_eligible(S1) is want_elig
+    # Brand-new GitHub account caps HUMAN_LIKELY even on STRONG_HISTORY.
+    set_time(T0)
+    c = fresh()
+    serve_github("newbie", subject=S1, created="2026-11-20T00:00:00Z")
+    serve_wallet(S1, 120)
+    call(c, S1, c.request_check, "newbie")
+    globals()["PROMPT_FN"] = jury("HUMAN_LIKELY", "STRONG_HISTORY")
+    out = json.loads(call(c, S1, c.run_check, S1))
+    assert out["band"] == "UNCERTAIN" and out["clamped"] == 1
+    assert c.is_eligible(S1) is False
+
+def t35_fetch_payload_types_and_caps():
+    set_time(T0)
+    c = fresh()
+    # bool id / float counters / future creation are not usable signals.
+    WEB[GH + "octocat"] = (200, json.dumps(
+        {"login": "octocat", "id": True, "created_at": "2011-01-25T18:44:36Z",
+         "public_repos": 8, "followers": 1, "bio": "SybilShield:" + S1}).encode())
+    expect_err(c, S1, c.request_check, "octocat", code="PROFILE_NOT_PROVEN")
+    # Impossible creation date: proof passes, signal snapshot rejects it at
+    # run time and the pending request stays retryable/cancellable.
+    WEB[GH + "octocat"] = (200, json.dumps(
+        {"login": "octocat", "id": 111, "created_at": "2011-02-31T00:00:00Z",
+         "public_repos": 8, "followers": 1, "bio": "SybilShield:" + S1}).encode())
+    call(c, S1, c.request_check, "octocat")
+    serve_wallet(S1, 120)
+    globals()["PROMPT_FN"] = jury("HUMAN_LIKELY", "STRONG_HISTORY")
+    expect_err(c, S1, c.run_check, S1, code="PROFILE_NOT_PROVEN")
+    assert call(c, S1, c.cancel_request) == "REQUEST_CANCELLED"
+    serve_github("octocat", subject=S1, github_id=111, repos=8, followers=10**30)
+    call(c, S1, c.request_check, "octocat")
+    # Float repo count at run time -> profile signal unusable -> retryable.
+    WEB[GH + "octocat"] = (200, json.dumps(
+        {"login": "octocat", "id": 111, "created_at": "2011-01-25T18:44:36Z",
+         "public_repos": 8.5, "followers": 1, "bio": "SybilShield:" + S1}).encode())
+    serve_wallet(S1, 10**30)
+    globals()["PROMPT_FN"] = jury("HUMAN_LIKELY", "STRONG_HISTORY")
+    expect_err(c, S1, c.run_check, S1, code="PROFILE_NOT_PROVEN")
+    assert json.loads(c.get_request(S1))["github"] == "octocat"  # intact
+    # Huge counters are capped in prompt/storage, never truncated into it raw.
+    serve_github("octocat", subject=S1, github_id=111, repos=10**30, followers=10**30)
+    seen = {}
+    def cap_jury(prompt, images):
+        seen["prompt"] = prompt
+        return {"band": "HUMAN_LIKELY", "reason_code": "STRONG_HISTORY"}
+    globals()["PROMPT_FN"] = cap_jury
+    out = json.loads(call(c, S1, c.run_check, S1))
+    assert out["signals"]["github_public_repos"] == 1000000000
+    assert out["signals"]["github_followers"] == 1000000000
+    assert out["signals"]["wallet_tx_count"] == 1000000000
+    assert "1000000000000000000000000000000" not in seen["prompt"]
+    assert int(c.balance) == 0
+
+def t36_pagination_edges():
+    set_time(T0)
+    c = fresh()
+    globals()["PROMPT_FN"] = jury("UNCERTAIN", "MIXED_SIGNALS")
+    subjects = ["0x%040x" % i for i in (11, 22, 33)]
+    for i, s in enumerate(subjects):
+        serve_github("pager%d" % i, subject=s)
+        serve_wallet(s, 120)
+        call(c, s, c.request_check, "pager%d" % i)
+        call(c, s, c.run_check, s)
+    assert [r["subject"] for r in json.loads(c.list_recent_checks(0, 2))] == [subjects[2], subjects[1]]
+    assert [r["subject"] for r in json.loads(c.list_recent_checks(-5, 2))] == [subjects[2], subjects[1]]
+    assert json.loads(c.list_recent_checks(0, 0)) == []
+    assert json.loads(c.list_recent_checks(0, -3)) == []
+    assert len(json.loads(c.list_recent_checks(0, 9999))) == 3   # capped at 50
+    assert json.loads(c.list_recent_checks(9999, 10)) == []
+    assert [r["subject"] for r in json.loads(c.list_recent_checks(2, 10))] == [subjects[0]]
+
+def t37_jury_raw_bounds_and_recovery():
+    set_time(T0)
+    c = fresh()
+    serve_github("octocat", subject=S1)
+    serve_wallet(S1, 120)
+    call(c, S1, c.request_check, "octocat")
+    for bad in ("x" * 5000, {"band": 123, "reason_code": "STRONG_HISTORY"},
+                ["HUMAN_LIKELY", "STRONG_HISTORY"], None):
+        globals()["PROMPT_FN"] = (lambda b: (lambda p, i: b))(bad)
+        expect_err(c, S1, c.run_check, S1, code="JURY_MALFORMED")
+    assert json.loads(c.get_request(S1))["github"] == "octocat"  # retryable
+    globals()["PROMPT_FN"] = lambda p, i: '{"band":"human_likely","reason_code":"strong_history"}'
+    out = json.loads(call(c, S1, c.run_check, S1))
+    assert out["band"] == "HUMAN_LIKELY" and c.is_eligible(S1) is True
+    assert int(c.balance) == 0
+
+
 TESTS = [t01_happy_path_full_signals, t02_pending_exists_and_username_immutable,
          t03_attestation_live, t04_cooldown_active, t05_run_check_no_pending,
          t06_clear_pending_exit, t07_bad_subject, t08_bad_username,
-         t09_proven_profile_no_clamp_when_wallet_absent, t10_no_clamp_thin_wallet_with_proven_profile,
-         t11_no_clamp_github_present_wallet_absent, t12_no_clamp_strong_wallet_with_proven_profile,
+         t09_wallet_fetch_failure_caps_band, t10_thin_wallet_caps_band,
+         t11_wallet_absent_caps_band, t12_strong_signals_no_clamp,
          t13_expired_attestation, t14_nonpayable_rejection, t15_jury_malformed,
          t16_fetch_failure_is_not_proven, t17_ring_buffer_bounded,
          t18_default_config_is_production, t19_bad_config, t20_views_on_unknown_subject,
@@ -743,7 +950,16 @@ TESTS = [t01_happy_path_full_signals, t02_pending_exists_and_username_immutable,
          t25_expired_clear_releases_reservation,
          t26_renamed_handle_same_github_id_cannot_back_second_wallet,
          t27_expired_attestation_lazy_eviction_and_abandoned_pending_clear,
-         t28_update_username_atomic_failure_and_success]
+         t28_update_username_atomic_failure_and_success,
+         t29_numeric_username_cannot_collide_with_github_id,
+         t30_update_to_renamed_handle_same_id_keeps_id_reservation,
+         t31_expired_pending_cannot_run_or_update_and_is_evictable,
+         t32_owner_can_replace_own_expired_pending,
+         t33_cooldown_cannot_be_bypassed_by_wallet_rotation,
+         t34_score_band_consistency_clamp,
+         t35_fetch_payload_types_and_caps,
+         t36_pagination_edges,
+         t37_jury_raw_bounds_and_recovery]
 
 if __name__ == "__main__":
     for t in TESTS:

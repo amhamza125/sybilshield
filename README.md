@@ -14,7 +14,7 @@ Use the wallet address in lowercase, for example `SybilShield:0x1234567890abcdef
 
 The contract fetches the GitHub profile and verifies the token when the request is made, when the username is corrected, and again when the check runs. The proof snapshot also records the account's immutable numeric GitHub `id`; request and attestation records store it as `github_id`. A missing profile, missing token, or token for another wallet is rejected with `PROFILE_NOT_PROVEN` and does not reserve the profile or create an attestation.
 
-GitHub usernames are normalized to lowercase, and reservations are keyed by both the login and the immutable numeric GitHub id. One GitHub account can back only one wallet while its request is pending or its attestation is live, so renaming the handle does not free the account for a second wallet. Another wallet attempting to use the same account is rejected with `PROFILE_IN_USE`. The reservation is released when the subject cancels or an expired pending request is cleared by anyone; after the attestation expires, a new proven request lazily evicts and overwrites the old reservation.
+GitHub usernames are normalized to lowercase (GitHub's hyphen rules are enforced), and reservations are keyed by both the login and the immutable numeric GitHub id in separate namespaces, so a numeric username can never collide with another account's id. One GitHub account can back only one wallet while its request is pending, its attestation is live, or the completed-check cooldown is still running, so renaming the handle or rotating to a fresh wallet does not free the account or bypass the cooldown. Another wallet attempting to use the same account is rejected with `PROFILE_IN_USE`. The reservation is released when the subject cancels or an expired pending request is cleared by anyone; an expired pending request no longer blocks a new proven request, which lazily evicts it. `get_profile_reservation` reports the reservation expiry and whether it is still live.
 
 ## How it works
 
@@ -26,7 +26,9 @@ GitHub usernames are normalized to lowercase, and reservations are keyed by both
 
 Verdict bands are `HUMAN_LIKELY`, `UNCERTAIN`, and `SYBIL_LIKELY`. Scores run from 0 to 100 and are derived from the verdict band and reason code.
 
-Pending requests expire after the configured request timeout. After that point, anyone can call `clear_pending(subject)` to remove the stuck request and release its profile reservation. Clearing or cancelling a request does not start the completed-check cooldown.
+Pending requests expire after the configured request timeout: an expired request can no longer be run or corrected (`REQUEST_EXPIRED`), anyone can call `clear_pending(subject)` to remove it and release its profile reservation, and the subject can replace it with a fresh request. Clearing or cancelling a request does not start the completed-check cooldown.
+
+The jury verdict passes a deterministic consistency clamp before it is stored. `HUMAN_LIKELY` requires a consistent reason (`STRONG_HISTORY` or `MIXED_SIGNALS`), a GitHub account at least 30 days old, and a readable wallet history at or above the thin-transaction threshold — a wallet-history fetch failure, thin activity, or a brand-new account caps the band at `UNCERTAIN` (recorded with `clamped: 1`) instead of producing eligibility on incomplete data. A contradictory `SYBIL_LIKELY` / `STRONG_HISTORY` verdict is likewise pulled to `UNCERTAIN`. Fetched counters are type-checked and capped before they reach the jury prompt or storage, and a malformed jury reply is rejected with `JURY_MALFORMED` leaving the pending request intact for a retry.
 
 ## Main methods
 
@@ -41,7 +43,7 @@ Pending requests expire after the configured request timeout. After that point, 
 | `is_eligible(subject)` | Returns true only for a live `HUMAN_LIKELY` attestation. |
 | `get_request(subject)` | Returns the pending request, if any. |
 | `get_profile_reservation(github_username)` | Returns the current profile reservation record, if any. |
-| `list_recent_checks(offset, limit)` | Returns recent completed checks from the bounded ring buffer. |
+| `list_recent_checks(offset, limit)` | Returns recent completed checks, newest first, from the bounded ring buffer. Negative offset is treated as 0, limit is capped at 50, and a limit of 0 or less returns an empty list. |
 | `get_config()` | Returns cooldown, validity, request timeout, thin-transaction threshold, ring size, and completed-check count. |
 
 The contract holds no funds. Every write is non-payable.
@@ -50,14 +52,14 @@ The contract holds no funds. Every write is non-payable.
 
 Network: GenLayer Studionet
 
-- Production: [0x3FC9a74CC50f0B3becb5Ae0CceF81cdEbFff65C3](https://explorer-studio.genlayer.com/address/0x3FC9a74CC50f0B3becb5Ae0CceF81cdEbFff65C3)
-- Production deploy transaction: `0x328fef594da08eeef812bafd504b72c1c30b9a8a5a14d2d216b662e997010ada`
-- Twin: [0x3046ceaf951B2163149176bB57F57822b5fdDF25](https://explorer-studio.genlayer.com/address/0x3046ceaf951B2163149176bB57F57822b5fdDF25)
-- Source SHA-256: `951e192df4b0ba01f04e037d4612f63d08f389c5f8f1ecc29dd63f2f621e1429`
+- Production: [0x573885408CF3276b0607122C87981676496c43F0](https://explorer-studio.genlayer.com/address/0x573885408CF3276b0607122C87981676496c43F0)
+- Production deploy transaction: `0xfa8821769def6c8b1e7b8d2d9a2ac3d29d9b23b874e6f0d7c6b7cb1dd89eb4a4`
+- Twin: [0xf2514DF3402e074D024c2c62065df158F04b7159](https://explorer-studio.genlayer.com/address/0xf2514DF3402e074D024c2c62065df158F04b7159)
+- Source SHA-256: `f070f915718d7dbbd7bc1522df68cc81bcf3a166c6fae61983f2e0e62d8ec84a`
 
 ## Verification
 
-- Offline suite: 28/28 passed.
+- Offline suite: 37/37 passed.
 - Studionet twin suite: ALL PASS.
 - An unproven profile was rejected with `PROFILE_NOT_PROVEN`.
 - Reusing the profile while a request was pending and while an attestation was live was rejected with `PROFILE_IN_USE`.
@@ -65,3 +67,4 @@ Network: GenLayer Studionet
 - Correcting the username to an unproven profile was rejected and left the original request intact.
 - Subject cancellation released the request and profile reservation.
 - A legitimate check completed with `github_proof=1` in the stored attestation signals.
+- Regression coverage added for: numeric-username/GitHub-id key collision, rename-to-new-handle keeping the id reservation, expired pending requests (`REQUEST_EXPIRED`, lazy eviction, owner replacement), cooldown bypass by wallet rotation, band/reason/signal consistency clamping, fetch payload type checks and counter caps, pagination edges, and oversized/non-string jury replies with retry recovery.
